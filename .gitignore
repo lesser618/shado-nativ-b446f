@@ -1,1 +1,3 @@
 .shadow/
+__pycache__/
+*.pyc

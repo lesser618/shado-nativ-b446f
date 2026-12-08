@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shadow Swarm v2.4 (Kepler + Antigravity) native CLI: validate, budget, context-pack, diff-pack, SQLite state, memos, sprints, ADRs, runs, repos, hooks, and doctor."""
+"""Shadow Swarm v2.5 (Kepler + Antigravity) native CLI: validate, budget, context-pack, diff-pack, sanitize, handoff, SQLite state, memos, sprints, ADRs, runs, repos, hooks, and doctor."""
 
 from __future__ import annotations
 
@@ -44,6 +44,54 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("secret-api-key", re.compile(r"(?i)\b" + "api_" + r"key\s*=")),
 )
 DEFERRED_MARKER_RE = re.compile(r"(?:#|//|/\*)\s*" + "TO" + r"DO\b|\b" + "FIX" + r"ME\b")
+_SANITIZE_SECRET_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    + "sk"
+    + r"(?:-[A-Za-z0-9_-]{3,}|_(?:live|test)_[A-Za-z0-9_-]{3,})"
+    + r"|gh[pousr]"
+    + r"_[A-Za-z0-9_-]{3,}"
+    + r"|github_pat_[A-Za-z0-9_]{6,}"
+    + r"|AI"
+    + r"za[A-Za-z0-9_-]{3,}"
+    + r")|(?i:\bBearer\s+[A-Za-z0-9._~+/=-]{4,})"
+    + r"|-----BEGIN (?:[A-Z0-9]+ )?PRIVATE "
+    + r"KEY-----"
+    + r"|(?i:\b(?:"
+    + "api_"
+    + "key|"
+    + "pass"
+    + r"word)\s*[:=]\s*(?:[\"'][^\"']+[\"']|[^\s,;]+))"
+)
+_SANITIZE_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_SANITIZE_WEALTH_RE = re.compile(
+    r"(?i)\b(?:private[\s-]+clients?|rsus?|centurion|(?:high[\s-]+)?net[\s-]+worth)\b"
+)
+_SANITIZE_AMOUNT_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:wire(?:\s+transfer)?|balance)\b(?:\s*(?:is|of|:|=))?\s*(?:USD\s*)?\$?\s*\d[\d,]*(?:\.\d+)?(?:\s?[KkMmBbTt]\b|\s?(?:thousand|million|billion)\b)?(?:\s*USD\b)?"
+    r"|\bUSD\s*\$?\s*\d[\d,]*(?:\.\d+)?(?:\s?[KkMmBbTt]\b|\s?(?:thousand|million|billion)\b)?"
+    r"|\$\s?\d[\d,]*(?:\.\d+)?(?:\s?[KkMmBbTt]\b|\s?(?:thousand|million|billion)\b)?(?:\s*USD\b)?"
+    r"|\b\d[\d,]*(?:\.\d+)?(?:\s?[KkMmBbTt])?\s*USD\b"
+    r")"
+)
+_SANITIZE_PHONE_RE = re.compile(
+    r"(?<!\w)(?:\+\d{1,3}[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]\d{3}[-.\s]\d{4}\b"
+    r"|(?<!\w)\+\d{1,3}[-.\s]\d{2,4}[-.\s]\d{3,4}[-.\s]\d{3,4}\b"
+)
+_SANITIZE_ACCOUNT_RE = re.compile(
+    r"\b\d{3}-\d{2}-\d{4}\b"
+    r"|\b\d{4}[-\s]\d{4}[-\s]\d{4}[-\s]\d{4}\b"
+    r"|(?i:\b(?:account|acct|routing|iban|ssn)\s*(?:no\.?|number|#|:|=)?\s*(?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{3,24}\b)"
+    r"|(?<![A-Za-z0-9.-])\d{8,19}(?![A-Za-z0-9.-])"
+)
+SANITIZE_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    ("secret", _SANITIZE_SECRET_RE, "[REDACTED_SECRET]"),
+    ("email", _SANITIZE_EMAIL_RE, "[REDACTED_EMAIL]"),
+    ("wealth", _SANITIZE_WEALTH_RE, "[REDACTED_WEALTH]"),
+    ("amount", _SANITIZE_AMOUNT_RE, "[REDACTED_AMOUNT]"),
+    ("phone", _SANITIZE_PHONE_RE, "[REDACTED_PHONE]"),
+    ("account", _SANITIZE_ACCOUNT_RE, "[REDACTED_ACCOUNT]"),
+)
 
 
 def est_tokens(text: str) -> int:
@@ -510,7 +558,7 @@ def search_memos(conn: sqlite3.Connection, query: str = "", limit: int = 25) -> 
     q = query.strip()
     if not q:
         rows = conn.execute(
-            "SELECT topic, body, updated_at FROM memos ORDER BY updated_at DESC LIMIT ?",
+            "SELECT topic, body, updated_at FROM memos ORDER BY updated_at DESC, rowid DESC LIMIT ?",
             (lim,),
         ).fetchall()
     else:
@@ -1204,8 +1252,143 @@ def cmd_doctor(_: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def sanitize_text(text: str) -> dict[str, Any]:
+    """Redact secrets, emails, wealth terms, amounts, phones, and account/SSN digits."""
+    current = text
+    categories: list[str] = []
+    total = 0
+    for category, pattern, replacement in SANITIZE_RULES:
+        current, count = pattern.subn(replacement, current)
+        if count:
+            categories.append(category)
+            total += count
+    return {
+        "sanitized_text": current,
+        "redaction_count": total,
+        "categories": categories,
+    }
+
+
+def cmd_sanitize(args: argparse.Namespace) -> int:
+    """Redact sensitive tokens from a file path or stdin (`-`)."""
+    if args.path == "-":
+        raw = sys.stdin.read()
+    else:
+        target = Path(args.path)
+        if not target.is_file():
+            print(json.dumps({"error": f"File not found: {args.path}"}), file=sys.stderr)
+            return 1
+        raw = target.read_text(encoding="utf-8", errors="replace")
+    result = sanitize_text(raw)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        sys.stdout.write(result["sanitized_text"])
+    return 0
+
+
+def _git_output(repo: Path, args: list[str]) -> list[str]:
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.quotePath=false", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            check=False,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    return [ln.rstrip() for ln in proc.stdout.splitlines() if ln.strip()]
+
+
+def _trim_words(text: str, limit: int) -> str:
+    words = text.split()
+    if len(words) <= limit:
+        return " ".join(words)
+    return " ".join(words[:limit]) + "..."
+
+
+def _compact_diff_stat(lines: list[str]) -> list[str]:
+    cleaned = [" ".join(ln.split()) for ln in lines if ln.strip()]
+    if len(cleaned) <= 4:
+        return cleaned
+    return [*cleaned[:3], cleaned[-1]]
+
+
+def build_handoff(
+    repo: Path | None = None,
+    db_path: Path | None = None,
+    max_words: int = 250,
+) -> dict[str, Any]:
+    """Build a <=max_words Kepler handoff summary of git state, open items, and latest memos."""
+    target_repo = (repo or ROOT).resolve()
+    limit = max(1, int(max_words))
+    git_info = _git_doctor_info(target_repo)
+    is_repo = bool(git_info.get("is_repo"))
+    branch = git_info.get("branch") or ("HEAD" if is_repo else "no-git")
+    wt_kind = "worktree" if git_info.get("is_worktree") else ("repo" if is_repo else "dir")
+    header = f"Branch: {branch} | Worktree: {target_repo.name} ({wt_kind})"
+
+    status_lines = [ln.strip() for ln in _git_output(target_repo, ["status", "--short"])[:10]] if is_repo else []
+    staged_lines = _compact_diff_stat(_git_output(target_repo, ["diff", "--cached", "--stat", "--no-color"])) if is_repo else []
+    unstaged_lines = _compact_diff_stat(_git_output(target_repo, ["diff", "--stat", "--no-color"])) if is_repo else []
+
+    with contextlib.closing(open_db(db_path or get_db_path())) as conn:
+        item_rows = conn.execute(
+            "SELECT id, kind, title FROM items WHERE status='open' ORDER BY id DESC LIMIT 3"
+        ).fetchall()
+        memo_rows = search_memos(conn, "", limit=3)
+
+    open_items = [f"#{r[0]} [{r[1]}] {_trim_words(str(r[2]), 12)}" for r in item_rows]
+    memos = [f"{m['topic']}: {_trim_words(m['body'], 14)}" for m in memo_rows]
+
+    buckets: list[tuple[str, list[str], str]] = [
+        ("Status", status_lines, "clean"),
+        ("Open items", open_items, "none"),
+        ("Memos", memos, "none"),
+        ("Staged diff --stat", staged_lines, "none"),
+        ("Unstaged diff --stat", unstaged_lines, "none"),
+    ]
+
+    def render() -> str:
+        lines = [header]
+        for label, entries, empty_val in buckets:
+            body = "; ".join(entries) if entries else empty_val
+            lines.append(f"{label}: {body}")
+        return "\n".join(lines)
+
+    while len(render().split()) > limit:
+        shrinkable = [b for b in buckets if len(b[1]) > 1]
+        if not shrinkable:
+            break
+        longest = max(shrinkable, key=lambda b: len(" ".join(b[1]).split()))
+        longest[1].pop()
+
+    text = render()
+    words = text.split()
+    if len(words) > limit:
+        text = " ".join(words[:limit])
+        words = text.split()
+    return {"handoff": text, "word_count": len(words)}
+
+
+def cmd_handoff(args: argparse.Namespace) -> int:
+    """Emit <=250-word Kepler handoff summary covering git, items, memos, and diff stats."""
+    repo = Path(args.repo).resolve() if args.repo else ROOT
+    payload = build_handoff(repo=repo, db_path=get_db_path(), max_words=args.max_words)
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(payload["handoff"])
+    return 0
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Shadow Swarm v2.4 Native CLI")
+    parser = argparse.ArgumentParser(description="Shadow Swarm v2.5 Native CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("validate", help="Validate roles, skills, token caps, and native rules").set_defaults(func=cmd_validate)
     sub.add_parser("budget", help="Show estimated token footprint and prompt-layer count").set_defaults(func=cmd_budget)
@@ -1298,6 +1481,17 @@ def main() -> int:
     p_hooks.set_defaults(func=cmd_install_hooks)
 
     sub.add_parser("doctor", help="Emit local environment, validate, and linked-repo diagnostics").set_defaults(func=cmd_doctor)
+
+    p_sanitize = sub.add_parser("sanitize", help="Redact secrets, PII, financial amounts, and wealth terms")
+    p_sanitize.add_argument("path", help="Input file path or '-' for stdin")
+    p_sanitize.add_argument("--json", action="store_true")
+    p_sanitize.set_defaults(func=cmd_sanitize)
+
+    p_handoff = sub.add_parser("handoff", help="Emit <=250-word Kepler handoff summary")
+    p_handoff.add_argument("--max-words", type=int, default=250)
+    p_handoff.add_argument("--repo", default=None)
+    p_handoff.add_argument("--json", action="store_true")
+    p_handoff.set_defaults(func=cmd_handoff)
 
     args = parser.parse_args()
     return args.func(args)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for Shadow Swarm v2.4 (validate, context-pack, state, memo FTS5, sprints, ADRs, runs/stats, repos, hooks, doctor, shadow_hub)."""
+"""Unit tests for Shadow Swarm v2.5 (validate, context-pack, sanitize, handoff, state, memo FTS5, sprints, ADRs, runs/stats, repos, hooks, doctor, shadow_hub)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from urllib.error import HTTPError
 from urllib.parse import quote
@@ -22,10 +23,10 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from shadow_hub import create_server  # noqa: E402
-from swarm_ctl import check_staged_repo, est_tokens, validate_repo  # noqa: E402
+from swarm_ctl import check_staged_repo, est_tokens, sanitize_text, validate_repo  # noqa: E402
 
 
-def _run_cli(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+def _run_cli(*args: str, env: dict[str, str] | None = None, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
     merged_env = os.environ.copy()
     if env:
         merged_env.update(env)
@@ -33,6 +34,7 @@ def _run_cli(*args: str, env: dict[str, str] | None = None) -> subprocess.Comple
         [sys.executable, str(SCRIPTS_DIR / "swarm_ctl.py"), *args],
         cwd=ROOT,
         env=merged_env,
+        input=input_text,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -487,7 +489,9 @@ class ShadowSwarmV2Tests(unittest.TestCase):
                 with urlopen(f"{base}/", timeout=5) as resp:
                     self.assertEqual(resp.status, 200)
                     html = resp.read().decode("utf-8")
-                    self.assertIn("Shadow Swarm v2.4", html)
+                    self.assertIn("Shadow Swarm v2.5", html)
+                    self.assertIn("Copy Kepler Handoff", html)
+                    self.assertIn("/api/handoff", html)
                     self.assertIn('id="summary"', html)
                     self.assertIn('id="repos"', html)
                     self.assertIn('id="memoSearch"', html)
@@ -532,6 +536,17 @@ class ShadowSwarmV2Tests(unittest.TestCase):
                 self.assertEqual(sprints[0]["slug"], "live-search-sprint")
                 self.assertIn("Goal:", sprints[0]["prompt"])
                 self.assertLessEqual(len(sprints[0]["prompt"].split()), 150)
+
+                status, handoff = _http_json(f"{base}/api/handoff")
+                self.assertEqual(status, 200)
+                self.assertIn("handoff", handoff)
+                self.assertIn("word_count", handoff)
+                self.assertLessEqual(handoff["word_count"], 250)
+                self.assertEqual(handoff["word_count"], len(handoff["handoff"].split()))
+                self.assertIn("Branch:", handoff["handoff"])
+                self.assertIn("Live Search Sprint", handoff["handoff"])
+                self.assertIn("Staged diff --stat:", handoff["handoff"])
+                self.assertIn("Unstaged diff --stat:", handoff["handoff"])
 
                 status, items = _http_json(f"{base}/api/items")
                 self.assertEqual(status, 200)
@@ -607,6 +622,134 @@ class ShadowSwarmV2Tests(unittest.TestCase):
                 server.server_close()
                 thread.join(timeout=2)
 
+
+    def test_sanitize_categories_cli_stdin_and_sub_5ms(self) -> None:
+        sk_tok = "sk" + "-projTest9988"
+        gh_tok = "ghp" + "_alphaBetaGamma123"
+        google_tok = "AI" + "zaSyDemoToken777"
+        bearer_tok = "Bearer " + "jwtPayload9876"
+        sample = (
+            f"Tokens: {sk_tok}, {gh_tok}, {google_tok}, {bearer_tok}. "
+            "Email: alice.wealth@example.com. "
+            "Amounts: $1,250.50, USD 5000, wire $25,000, balance: 12345.67. "
+            "Phones: (415) 555-0199 or +1-415-555-0188. "
+            "Accounts: SSN 123-45-6789, account #9876543210, 4111-2222-3333-4444. "
+            "Wealth: Private Client RSU grant, Centurion card, net worth review. "
+            "Safe: port 8765 on 2026-12-07 and check balance."
+        )
+        # Warmup and <5ms latency check over ~4KB text
+        sanitize_text(sample)
+        big_sample = "\n".join([sample] * 10)
+        t0 = time.perf_counter()
+        res = sanitize_text(big_sample)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 5.0, f"sanitize took {elapsed_ms:.2f}ms")
+
+        single = sanitize_text(sample)
+        out_text = single["sanitized_text"]
+        for placeholder in (
+            "[REDACTED_SECRET]",
+            "[REDACTED_EMAIL]",
+            "[REDACTED_AMOUNT]",
+            "[REDACTED_PHONE]",
+            "[REDACTED_ACCOUNT]",
+            "[REDACTED_WEALTH]",
+        ):
+            self.assertIn(placeholder, out_text)
+        for leak in (sk_tok, gh_tok, google_tok, "jwtPayload9876", "alice.wealth@example.com", "123-45-6789", "9876543210", "415) 555-0199", "$1,250.50"):
+            self.assertNotIn(leak, out_text)
+        self.assertIn("port 8765 on 2026-12-07", out_text)
+        self.assertIn("check balance", out_text)
+        self.assertIsInstance(single["categories"], list)
+        self.assertEqual(single["categories"], ["secret", "email", "wealth", "amount", "phone", "account"])
+        self.assertGreaterEqual(single["redaction_count"], 12)
+
+        # CLI stdin (`-`) with --json and file path without --json
+        cli_stdin = _run_cli("sanitize", "-", "--json", input_text=sample)
+        self.assertEqual(cli_stdin.returncode, 0, cli_stdin.stderr)
+        cli_body = json.loads(cli_stdin.stdout)
+        self.assertEqual(cli_body["redaction_count"], single["redaction_count"])
+        self.assertEqual(cli_body["categories"], single["categories"])
+
+        # Additional edge cases: high net worth, 8-digit account, api_key/password assignments
+        kv_sample = f'{"api_" + "key"}=topsecret {"pass" + "word"}=hunter2 high net worth acct 12345678'
+        kv_res = sanitize_text(kv_sample)
+        self.assertNotIn("topsecret", kv_res["sanitized_text"])
+        self.assertNotIn("hunter2", kv_res["sanitized_text"])
+        self.assertNotIn("12345678", kv_res["sanitized_text"])
+        self.assertEqual(kv_res["categories"], ["secret", "wealth", "account"])
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            fpath = Path(tmp) / "notes.txt"
+            fpath.write_text(f"Contact bob@corp.io with {sk_tok}\n", encoding="utf-8")
+            cli_file = _run_cli("sanitize", str(fpath))
+            self.assertEqual(cli_file.returncode, 0, cli_file.stderr)
+            self.assertIn("[REDACTED_EMAIL]", cli_file.stdout)
+            self.assertIn("[REDACTED_SECRET]", cli_file.stdout)
+            self.assertNotIn("bob@corp.io", cli_file.stdout)
+
+            missing = _run_cli("sanitize", str(Path(tmp) / "missing.txt"))
+            self.assertNotEqual(missing.returncode, 0)
+
+    def test_handoff_cli_git_items_memos_and_word_cap(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root_tmp = Path(tmp)
+            repo = root_tmp / "kepler-wt"
+            repo.mkdir()
+            _git_init(repo)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "dev@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Dev"], check=True)
+            (repo / "base.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "unstaged.py").write_text("u = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "base.py", "unstaged.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+            # Staged + unstaged diffs + 12 status files (verify top-10 cap)
+            (repo / "base.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "base.py"], check=True)
+            (repo / "unstaged.py").write_text("u = 1\nv = 2\n", encoding="utf-8")
+            for i in range(11):
+                (repo / f"extra_{i:02d}.txt").write_text(f"{i}\n", encoding="utf-8")
+
+            db_path = root_tmp / "handoff.db"
+            env = {"SHADOW_DB_PATH": str(db_path)}
+            for i in range(1, 5):
+                _run_cli("state", "add", f"Open task {i}", "--kind", "dev", env=env)
+            done_res = _run_cli("state", "add", "Finished task", "--kind", "dev", env=env)
+            done_id = json.loads(done_res.stdout)["id"]
+            _run_cli("state", "done", "--id", str(done_id), env=env)
+
+            for i in range(1, 5):
+                _run_cli("memo", "set", f"topic-{i}", f"Memo body number {i} details", env=env)
+                time.sleep(0.01)
+
+            res = _run_cli("handoff", "--repo", str(repo), "--max-words", "250", "--json", env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            payload = json.loads(res.stdout)
+            text = payload["handoff"]
+            self.assertLessEqual(payload["word_count"], 250)
+            self.assertEqual(payload["word_count"], len(text.split()))
+            self.assertIn("Branch:", text)
+            self.assertIn("Worktree: kepler-wt", text)
+            self.assertIn("base.py", text)
+            self.assertIn("unstaged.py", text)
+            # Top-10 status cap
+            status_line = next(ln for ln in text.splitlines() if ln.startswith("Status:"))
+            self.assertEqual(len(status_line.removeprefix("Status: ").split("; ")), 10)
+            # Top-3 open items (4, 3, 2; not 1 or Finished task)
+            for keep in ("Open task 4", "Open task 3", "Open task 2"):
+                self.assertIn(keep, text)
+            self.assertNotIn("Open task 1", text)
+            self.assertNotIn("Finished task", text)
+            # Latest-3 memos (4, 3, 2; not 1)
+            for keep in ("topic-4", "topic-3", "topic-2"):
+                self.assertIn(keep, text)
+            self.assertNotIn("topic-1", text)
+
+            # Strict lower --max-words cap and plain-text output
+            capped = _run_cli("handoff", "--repo", str(repo), "--max-words", "45", env=env)
+            self.assertEqual(capped.returncode, 0, capped.stderr)
+            self.assertLessEqual(len(capped.stdout.split()), 45)
 
 if __name__ == "__main__":
     unittest.main()

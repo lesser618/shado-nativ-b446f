@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shadow Swarm v2.4 local dashboard and JSON API bound strictly to 127.0.0.1."""
+"""Shadow Swarm v2.5 local dashboard and JSON API bound strictly to 127.0.0.1."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from swarm_ctl import (  # noqa: E402
     VALID_KINDS,
+    build_handoff,
     compute_metrics,
     get_db_path,
     list_repos,
@@ -36,12 +37,13 @@ DASHBOARD_HTML = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Shadow Swarm v2.4 — Local Hub</title>
+<title>Shadow Swarm v2.5 — Local Hub</title>
 <style>
   body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: #0f1117; color: #e5e7eb; max-width: 820px; margin: 2rem auto; padding: 0 1rem; }
   h1 { font-size: 1.25rem; color: #7dd3fc; margin-bottom: .25rem; }
   h2 { font-size: .95rem; color: #93c5fd; margin: 1.25rem 0 .5rem; }
-  .sub { color: #9ca3af; font-size: .85rem; margin-bottom: 1rem; }
+  .hdr { display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; margin-bottom: 1rem; }
+  .sub { color: #9ca3af; font-size: .85rem; }
   .summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: .5rem; margin-bottom: 1rem; }
   .stat { background: #151922; border: 1px solid #262b38; border-radius: 6px; padding: .55rem .7rem; }
   .stat-k { font-size: .72rem; color: #9ca3af; text-transform: uppercase; }
@@ -68,8 +70,13 @@ DASHBOARD_HTML = """<!doctype html>
 </style>
 </head>
 <body>
-  <h1>Shadow Swarm v2.4</h1>
-  <div class="sub">100% Native Local Hub (127.0.0.1 + SQLite WAL)</div>
+  <header class="hdr">
+    <div>
+      <h1>Shadow Swarm v2.5</h1>
+      <div class="sub">100% Native Local Hub (127.0.0.1 + SQLite WAL)</div>
+    </div>
+    <button id="copyHandoffBtn" type="button" class="copy-prompt">Copy Kepler Handoff</button>
+  </header>
   <div id="summary" class="summary"></div>
   <div id="roles" class="roles"></div>
   <div id="repos" class="repos"></div>
@@ -272,6 +279,15 @@ async function load() {
   renderMemos(await memosRes.json());
 }
 
+document.getElementById('copyHandoffBtn').onclick = async (e) => {
+  const btn = e.currentTarget;
+  const res = await fetch('/api/handoff');
+  const data = await res.json();
+  await copyText(data.handoff || '');
+  btn.textContent = `Copied (${data.word_count}w)!`;
+  setTimeout(() => { btn.textContent = 'Copy Kepler Handoff'; }, 1200);
+};
+
 document.getElementById('memoSearch').addEventListener('input', (e) => {
   fetchMemos(e.target.value);
 });
@@ -368,6 +384,13 @@ class ShadowHubHandler(BaseHTTPRequestHandler):
             self._send_json(200, memos)
         elif path == "/api/sprints":
             self._send_json(200, list_sprints(self.server.db_path))
+        elif path == "/api/handoff":
+            raw_max = (params.get("max_words") or ["250"])[0]
+            try:
+                max_words = max(1, min(250, int(raw_max)))
+            except ValueError:
+                max_words = 250
+            self._send_json(200, build_handoff(db_path=self.server.db_path, max_words=max_words))
         elif path == "/api/items":
             with contextlib.closing(open_db(self.server.db_path)) as conn:
                 rows = conn.execute(
@@ -471,7 +494,7 @@ def create_server(port: int = 8765, db_path: Path | None = None, quiet: bool = F
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Shadow Swarm v2.4 Local HTTP Hub (127.0.0.1 only)")
+    parser = argparse.ArgumentParser(description="Shadow Swarm v2.5 Local HTTP Hub (127.0.0.1 only)")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--db", type=Path, default=None)
     args = parser.parse_args()
